@@ -207,7 +207,36 @@ jobs:
 
       - name: Free up some disk space.
         shell: bash
-        run: find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
+        run: |
+          # 原来的写法是 '(' '(' ! '(' ... -o -empty ')' -delete，实测会把
+          # 白名单内的文件连同整棵目录树一起删掉（Qt-<ver>/lib/cmake/Qt6/
+          # Qt6Config.cmake 就是这么没的，主构建的 find_package(QT) 随之失败）。
+          # 改成标准 ! 链，并且整棵 Qt-* 子树无条件豁免：Qt 的 cmake/cps
+          # 包配置必须留到 configure 阶段。
+          libs="$(cygpath -u "$LibrariesPath")"
+          find "$libs" -type f \
+            ! -path "$libs/Qt-*/*" \
+            ! -name '*.lib' ! -name '*.a' ! -name '*.exe' \
+            ! -name '*.h' ! -name '*.hpp' ! -name '*.inc' \
+            ! -name '*.cmake' ! -name '*.cps' ! -name '*.prl' ! -name '*.pc' \
+            ! -path '*/include/*' ! -path '*/objects-*' \
+            ! -path '*/cache_keys/*' ! -path '*/patches/*' \
+            ! -path '*/nv-codec-headers/*' \
+            ! -path '*/src/wallet_engine/*' \
+            -delete
+          du -sh "$libs" | tail -1
+
+      - name: Check Qt package files survived cleanup.
+        shell: bash
+        run: |
+          libs="$(cygpath -u "$LibrariesPath")"
+          cfg=$(ls -1 "$libs"/Qt-*/lib/cmake/Qt6/Qt6Config.cmake 2>/dev/null | head -1)
+          if [ -z "$cfg" ]; then
+            echo "ERROR: Qt6Config.cmake is missing after the disk cleanup."
+            ls -1 "$libs" | head -20
+            exit 1
+          fi
+          echo "Qt package config OK: $cfg"
 
       - name: Telegram Desktop build.
         run: |
