@@ -153,24 +153,17 @@ jobs:
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
-      - name: Install git hook (unpin yanked serde).
-        shell: bash
+      - name: Patch prepare.py (unpin yanked serde).
+        shell: pwsh
         run: |
-          mkdir -p /c/ci/hooks
-          cat > /c/ci/hooks/post-checkout <<'HOOK'
-          #!/bin/sh
-          # wallet-engine pins serde = "=1.0.229", which crates.io has yanked.
-          # Rewrite the pin to a caret requirement right after checkout so cargo
-          # can resolve a live 1.0.x release instead of hard-failing.
-          if [ -f Cargo.toml ] && grep -q '"=1\.0\.229"' Cargo.toml 2>/dev/null; then
-            sed -i 's/"=1\.0\.229"/"1.0.229"/g' Cargo.toml
-            echo "[hook] unpinned yanked serde in $PWD"
-          fi
-          exit 0
-          HOOK
-          chmod +x /c/ci/hooks/post-checkout
-          git config --global core.hooksPath "C:/ci/hooks"
-          echo "hooksPath=$(git config --global --get core.hooksPath)"
+          $py = "$env:TBUILD\$env:REPO_NAME\Telegram\build\prepare\prepare.py"
+          $raw = Get-Content $py -Raw
+          $anchor = "    git apply ../patches/wallet-engine.patch"
+          if (-not $raw.Contains($anchor)) { throw "anchor not found in prepare.py" }
+          $line = "    python -c ""import pathlib;p=pathlib.Path('Cargo.toml');t=p.read_text(encoding='utf-8');p.write_text(t.replace('=1.0.229','1.0.229'),encoding='utf-8')"""
+          $new = $raw.Replace($anchor, $anchor + "`n" + $line)
+          Set-Content $py $new -NoNewline
+          Write-Host "prepare.py patched: wallet-engine will unpin serde after applying its patch"
 
       - name: Libraries.
         id: libs
