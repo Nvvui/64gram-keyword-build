@@ -153,10 +153,64 @@ jobs:
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
+      - name: Install git hook (unpin yanked serde).
+        shell: bash
+        run: |
+          mkdir -p /c/ci/hooks
+          cat > /c/ci/hooks/post-checkout <<'HOOK'
+          #!/bin/sh
+          # wallet-engine pins serde = "=1.0.229", which crates.io has yanked.
+          # Rewrite the pin to a caret requirement right after checkout so cargo
+          # can resolve a live 1.0.x release instead of hard-failing.
+          if [ -f Cargo.toml ] && grep -q '"=1\.0\.229"' Cargo.toml 2>/dev/null; then
+            sed -i 's/"=1\.0\.229"/"1.0.229"/g' Cargo.toml
+            echo "[hook] unpinned yanked serde in $PWD"
+          fi
+          exit 0
+          HOOK
+          chmod +x /c/ci/hooks/post-checkout
+          git config --global core.hooksPath "C:/ci/hooks"
+          echo "hooksPath=$(git config --global --get core.hooksPath)"
+
       - name: Libraries.
+        id: libs
+        continue-on-error: true
         run: |
           set CARGO_INCREMENTAL=0
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+
+      - name: Fix pinned serde if hook missed.
+        if: steps.libs.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $hit = 0
+          Get-ChildItem "$env:LibrariesPath" -Filter Cargo.toml -Recurse -Depth 2 -ErrorAction SilentlyContinue | ForEach-Object {
+            $raw = Get-Content $_.FullName -Raw
+            if ($raw -match '"=1\.0\.229"') {
+              Set-Content $_.FullName ($raw -replace '"=1\.0\.229"', '"1.0.229"') -NoNewline
+              Write-Host "patched $($_.FullName)"
+              $hit++
+            }
+          }
+          Write-Host "patched files: $hit"
+          if ($hit -eq 0) { exit 1 }
+
+      - name: Libraries (retry).
+        if: steps.libs.outcome == 'failure'
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+
+      - name: Verify serde is not pinned.
+        shell: pwsh
+        run: |
+          $f = "$env:LibrariesPath\wallet-engine\Cargo.toml"
+          if (Test-Path $f) {
+            Get-Content $f | Select-String -Pattern 'serde'
+            if ((Get-Content $f -Raw) -match '"=1\.0\.229"') { throw "serde still pinned" }
+          } else {
+            Write-Host "wallet-engine/Cargo.toml not present"
+          }
 
       - name: Free up some disk space.
         shell: bash
