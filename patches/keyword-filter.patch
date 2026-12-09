@@ -118,10 +118,10 @@ index 12d9a81..40f5567 100644
  } // namespace HistoryView
 diff --git a/Telegram/SourceFiles/keyword_filter/keyword_filter.cpp b/Telegram/SourceFiles/keyword_filter/keyword_filter.cpp
 new file mode 100644
-index 0000000..355b736
+index 0000000..083d4f0
 --- /dev/null
 +++ b/Telegram/SourceFiles/keyword_filter/keyword_filter.cpp
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,355 @@
 +/*
 +This file is part of the 64Gram keyword filter mod,
 +based on Telegram Desktop sources.
@@ -162,6 +162,7 @@ index 0000000..355b736
 +struct State {
 +	std::vector<RuleData> global;
 +	base::flat_map<uint64, std::vector<RuleData>> perPeer;
++	bool enabled = true;
 +	int version = 0;
 +	bool loaded = false;
 +	rpl::event_stream<> updates;
@@ -251,6 +252,7 @@ index 0000000..355b736
 +		return result;
 +	};
 +	state.global = readList(obj.value(u"global"_q));
++	state.enabled = obj.value(u"enabled"_q).toBool(true);
 +	const auto peers = obj.value(u"peers"_q).toObject();
 +	for (auto it = peers.begin(); it != peers.end(); ++it) {
 +		const auto key = it.key().toULongLong();
@@ -276,6 +278,7 @@ index 0000000..355b736
 +		return array;
 +	};
 +	auto obj = QJsonObject();
++	obj.insert(u"enabled"_q, state.enabled);
 +	obj.insert(u"global"_q, writeList(state.global));
 +	auto peers = QJsonObject();
 +	for (const auto &[id, list] : state.perPeer) {
@@ -316,6 +319,9 @@ index 0000000..355b736
 +bool ShouldHide(not_null<HistoryItem*> item) {
 +	Load();
 +	auto &state = Data();
++	if (!state.enabled) {
++		return false;
++	}
 +	if (state.global.empty() && state.perPeer.empty()) {
 +		return false;
 +	}
@@ -451,6 +457,21 @@ index 0000000..355b736
 +	return Data().version;
 +}
 +
++bool Enabled() {
++	Load();
++	return Data().enabled;
++}
++
++void SetEnabled(bool enabled) {
++	Load();
++	auto &state = Data();
++	if (state.enabled == enabled) {
++		return;
++	}
++	state.enabled = enabled;
++	Changed();
++}
++
 +rpl::producer<> Updates() {
 +	return Data().updates.events();
 +}
@@ -458,10 +479,10 @@ index 0000000..355b736
 +} // namespace KeywordFilter
 diff --git a/Telegram/SourceFiles/keyword_filter/keyword_filter.h b/Telegram/SourceFiles/keyword_filter/keyword_filter.h
 new file mode 100644
-index 0000000..249a134
+index 0000000..53e2017
 --- /dev/null
 +++ b/Telegram/SourceFiles/keyword_filter/keyword_filter.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,57 @@
 +/*
 +This file is part of the 64Gram keyword filter mod,
 +based on Telegram Desktop sources.
@@ -511,16 +532,20 @@ index 0000000..249a134
 +// 过滤规则版本号，元素用它做缓存失效。
 +[[nodiscard]] int Version();
 +
++// 总开关：关闭后所有规则暂停生效，规则本身保留。
++[[nodiscard]] bool Enabled();
++void SetEnabled(bool enabled);
++
 +// 任一变更都会触发。
 +[[nodiscard]] rpl::producer<> Updates();
 +
 +} // namespace KeywordFilter
 diff --git a/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp
 new file mode 100644
-index 0000000..64d15ff
+index 0000000..24417d4
 --- /dev/null
 +++ b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,587 @@
 +/*
 +This file is part of the 64Gram keyword filter mod,
 +based on Telegram Desktop sources.
@@ -535,6 +560,9 @@ index 0000000..64d15ff
 +#include "base/timer.h"
 +#include "data/data_peer.h"
 +#include "data/data_session.h"
++#include "dialogs/dialogs_indexed_list.h"
++#include "dialogs/dialogs_main_list.h"
++#include "dialogs/dialogs_row.h"
 +#include "history/history.h"
 +#include "history/history_item.h"
 +#include "main/main_session.h"
@@ -558,6 +586,16 @@ index 0000000..64d15ff
 +namespace {
 +
 +constexpr auto kTimeoutMs = 2 * crl::time(1000);
++
++// 规则或总开关变化后，让已打开的聊天按新状态重算消息可见性。
++void RefreshChats(not_null<Main::Session*> session) {
++	const auto list = session->data().chatsList()->indexed()->all();
++	for (const auto &row : list) {
++		if (const auto history = row->history()) {
++			session->data().notifyHistoryChangeDelayed(history);
++		}
++	}
++}
 +
 +// 行标题上的标志位提示（默认态不显示）。
 +QString RuleSuffix(const Rule &rule) {
@@ -885,6 +923,17 @@ index 0000000..64d15ff
 +		auto *ignoreCaseCheck = static_cast<Ui::Checkbox*>(nullptr);
 +		AddOptionCheckboxes(box, false, true, &regexCheck, &ignoreCaseCheck);
 +
++		// 总开关：勾上 = 所有规则暂停生效（规则本身保留在列表里）。
++		const auto disableAll = box->addRow(object_ptr<Ui::Checkbox>(
++			box,
++			u"关闭所有屏蔽词"_q,
++			!Enabled(),
++			st::defaultBoxCheckbox));
++		disableAll->checkedChanges(
++		) | rpl::on_next([=](bool checked) {
++			SetEnabled(!checked);
++		}, disableAll->lifetime());
++
 +		box->addRow(object_ptr<Ui::FlatLabel>(
 +			box,
 +			rpl::single(u"命中关键词的消息将不再显示。"_q),
@@ -893,8 +942,6 @@ index 0000000..64d15ff
 +		box->addSkip(4);
 +
 +		const auto content = box->verticalLayout();
-+		const auto host = box->lifetime()
-+			.make_state<QPointer<Ui::VerticalLayout>>();
 +
 +		const auto addRuleRow = [=](
 +				not_null<Ui::VerticalLayout*> target,
@@ -951,14 +998,15 @@ index 0000000..64d15ff
 +			tabPeer->setGeometry(half + 2, 0, size.width() - half - 2, h);
 +		}, tabs->lifetime());
 +
++		// 列表只创建一次：切换页时用 clear() 清空重建。
++		// 之前用 deleteLater + 新建，旧行还在布局里占高度，新内容被挤到
++		// 可视区之外，表现就是切换后下半区一片空白。
++		const auto list = content->add(
++			object_ptr<Ui::VerticalLayout>(content),
++			st::boxRowPadding);
++
 +		const auto rebuild = [=] {
-+			if (*host) {
-+				(*host)->deleteLater();
-+			}
-+			const auto list = content->add(
-+				object_ptr<Ui::VerticalLayout>(content),
-+				QMargins(0, 0, 0, 0));
-+			*host = list;
++			list->clear();
 +
 +			const auto refreshTabTexts = [=] {
 +				*globalTabText = u"全局生效 (%1)"_q.arg(*globalCount);
@@ -1050,7 +1098,10 @@ index 0000000..64d15ff
 +
 +		rebuild();
 +		KeywordFilter::Updates(
-+		) | rpl::on_next(rebuild, box->lifetime());
++		) | rpl::on_next([=] {
++			rebuild();
++			RefreshChats(session);
++		}, box->lifetime());
 +
 +		box->addSkip(8);
 +
