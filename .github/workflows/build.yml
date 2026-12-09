@@ -1,0 +1,197 @@
+name: Build 64Gram keyword-filter edition
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream tag to build (empty = latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Force build even if upstream ref unchanged'
+        type: boolean
+        default: false
+  schedule:
+    # Every Monday 20:17 UTC (Tue 04:17 Beijing) check upstream release
+    - cron: '17 20 * * 1'
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve upstream ref
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ github.event.inputs.upstream_ref }}
+          FORCE: ${{ github.event.inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ -n "$INPUT_REF" ]; then
+            REF="$INPUT_REF"
+          else
+            REF=$(gh api repos/TDesktop-x64/tdesktop/releases/latest --jq .tag_name)
+          fi
+          OLD=$(cat UPSTREAM_REF 2>/dev/null || echo none)
+          BUILD=false
+          case "$EVENT" in
+            schedule)
+              [ "$REF" != "$OLD" ] && BUILD=true ;;
+            *)
+              BUILD=true ;;
+          esac
+          [ "$FORCE" = "true" ] && BUILD=true
+          echo "ref=$REF"  >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT ref=$REF old=$OLD build=$BUILD"
+
+      - name: Bump UPSTREAM_REF when changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEWREF: ${{ steps.resolve.outputs.ref }}
+        run: |
+          OLD=$(cat UPSTREAM_REF 2>/dev/null || echo none)
+          if [ "$NEWREF" != "$OLD" ]; then
+            echo "$NEWREF" > UPSTREAM_REF
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add UPSTREAM_REF
+            git commit -m "bump upstream to $NEWREF [skip ci]"
+            git push
+            echo "Bumped UPSTREAM_REF: $OLD -> $NEWREF"
+          fi
+
+  build:
+    name: Build Windows x64 Release
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 350
+    env:
+      UPSTREAM_REF: ${{ needs.resolve.outputs.ref }}
+      REPO_NAME: 64Gram
+      PREPARE_PATH: Telegram/build/prepare/prepare.py
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Checkout this repo (patches).
+        uses: actions/checkout@v4
+
+      - name: Clean up preinstalled software.
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories.
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Clone upstream.
+        uses: actions/checkout@v4
+        with:
+          repository: TDesktop-x64/tdesktop
+          ref: ${{ env.UPSTREAM_REF }}
+          submodules: recursive
+          path: TBuild\64Gram
+
+      - name: Apply keyword-filter patch.
+        run: |
+          cd /d %GITHUB_WORKSPACE%\TBuild\64Gram
+          git apply --whitespace=nowarn "%GITHUB_WORKSPACE%\patches\keyword-filter.patch"
+          git status --short
+
+      - name: First set up.
+        shell: bash
+        run: |
+          TBUILD="$GITHUB_WORKSPACE/TBuild"
+          REPO_NAME=64Gram
+          DOCPATH=$TBUILD/$REPO_NAME/docs/building-win.md
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+          echo "Configurate git for cherry-picks."
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Native Tools Command Prompt.
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
+
+      - name: NuGet sources.
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Libraries.
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+
+      - name: Free up some disk space.
+        shell: bash
+        run: find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
+
+      - name: Telegram Desktop build.
+        run: |
+          cd %TBUILD%\%REPO_NAME%\Telegram
+          call configure.bat ^
+            -D TDESKTOP_API_TEST=ON ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          cmake --build ..\out --config Release --parallel
+
+      - name: Move artifact.
+        shell: pwsh
+        run: |
+          $out = "$env:TBUILD\64Gram\out\Release"
+          New-Item -ItemType Directory -Force -Path artifact | Out-Null
+          Copy-Item "$out\64Gram.exe" artifact\
+          if (Test-Path "$out\Updater.exe") { Copy-Item "$out\Updater.exe" artifact\ }
+          (Get-Item artifact\64Gram.exe).Length
+
+      - uses: actions/upload-artifact@v4
+        name: Upload artifact.
+        with:
+          name: 64Gram-keyword-${{ env.UPSTREAM_REF }}
+          path: artifact\
+          retention-days: 30
+
+      - name: Publish to release.
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "kw-$env:UPSTREAM_REF"
+          gh release create $tag artifact\64Gram.exe --title "keyword-filter edition $env:UPSTREAM_REF" --notes "64Gram $env:UPSTREAM_REF with keyword filter feature. Portable usage: keep 64Gram.exe next to an empty TelegramForcePortable folder. Built on GitHub Actions." --clobber

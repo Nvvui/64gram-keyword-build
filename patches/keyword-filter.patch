@@ -1,0 +1,1161 @@
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index a905c74..42d7af7 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -1655,6 +1655,10 @@ PRIVATE
+     main/session/send_as_peers.h
+     main/session/session_show.cpp
+     main/session/session_show.h
++    keyword_filter/keyword_filter.cpp
++    keyword_filter/keyword_filter.h
++    keyword_filter/keyword_scope_box.cpp
++    keyword_filter/keyword_scope_box.h
+     media/audio/media_audio.cpp
+     media/audio/media_audio.h
+     media/audio/media_audio_edit.cpp
+diff --git a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+index 4e65756..8c0ebb0 100644
+--- a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+@@ -36,6 +36,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "boxes/stickers_box.h"
+ #include "boxes/translate_box.h"
+ #include "chat_helpers/message_field.h" // FactcheckFieldIniter.
++#include "keyword_filter/keyword_scope_box.h" // 64Gram keyword filter.
+ #include "core/application.h"
+ #include "core/click_handler_types.h"
+ #include "core/file_utilities.h"
+@@ -2129,6 +2130,18 @@ void FillContextMenuItems(
+ 			list->clearSelected();
+ 		}, &st::menuIconCopy);
+ 	}
++	if (request.overSelection
++		&& view) {
++		const auto owner = &view->history()->owner();
++		result->addAction(u"关键词屏蔽"_q, [=] {
++			if (const auto item = owner->message(itemId)) {
++				KeywordFilter::ShowKeywordBlockBox(
++					list->controller()->uiShow(),
++					item,
++					list->getSelectedText().expanded);
++			}
++		}, &st::menuIconTagFilter);
++	}
+ 	if (request.overSelection
+ 		&& view
+ 		&& !Ui::SkipTranslate(list->getSelectedText().rich)) {
+@@ -2207,6 +2220,17 @@ void FillContextMenuItems(
+ 				}, &st::menuIconCopy);
+ 			}
+ 
++			// 64Gram keyword filter: block a keyword from this message.
++			// Even in no-forwarding chats: filtering is local-only.
++			result->addAction(u"关键词屏蔽"_q, [=] {
++				if (const auto item = owner->message(itemId)) {
++					KeywordFilter::ShowKeywordBlockBox(
++						list->controller()->uiShow(),
++						item,
++						QString());
++				}
++			}, &st::menuIconTagFilter);
++
+ 			const auto translate = mediaHasTextForCopy
+ 				? (HistoryView::TransribedText(item)
+ 					.append('\n')
+diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegram/SourceFiles/history/view/history_view_message.cpp
+index bc314d3..e27ad6a 100644
+--- a/Telegram/SourceFiles/history/view/history_view_message.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_message.cpp
+@@ -19,6 +19,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "core/click_handler_types.h" // ClickHandlerContext
+ #include "core/ui_integration.h"
+ #include "core/update_checker.h"
++#include "keyword_filter/keyword_filter.h"
+ #include "history/view/media/history_view_media_generic.h"
+ #include "history/view/media/history_view_suggest_decision.h"
+ #include "history/view/media/history_view_web_page.h"
+@@ -713,6 +714,16 @@ bool Message::hasRichPage() const {
+ 	return (richpage() != nullptr);
+ }
+ 
++// 关键词屏蔽：命中则整个消息不渲染。
++// 规则版本号变了才重算（添加/删除关键词后所有已渲染元素自动跟随）。
++bool Message::isHidden() const {
++	if (_keywordFilterVersion != KeywordFilter::Version()) {
++		_keywordFilterVersion = KeywordFilter::Version();
++		_hiddenByKeyword = KeywordFilter::ShouldHide(data());
++	}
++	return _hiddenByKeyword || Element::isHidden();
++}
++
+ void Message::requestRichPageRepaint(QRect articleRect) const {
+ 	Q_UNUSED(articleRect);
+ 	repaint();
+diff --git a/Telegram/SourceFiles/history/view/history_view_message.h b/Telegram/SourceFiles/history/view/history_view_message.h
+index 12d9a81..40f5567 100644
+--- a/Telegram/SourceFiles/history/view/history_view_message.h
++++ b/Telegram/SourceFiles/history/view/history_view_message.h
+@@ -309,6 +309,9 @@ public:
+ 	QPoint mediaTopLeft() const override;
+ 	[[nodiscard]] BottomRippleMask bottomRippleMask(int buttonHeight) const;
+ 
++	// 关键词屏蔽（KeywordFilter）：命中则整个消息不渲染。
++	bool isHidden() const override;
++
+ 	void setInstantViewMediaRuntime(QString pageUrl);
+ 	[[nodiscard]] bool hasRichPage() const;
+ 	void requestRichPageRepaint(QRect articleRect) const;
+@@ -574,6 +577,10 @@ private:
+ 	BottomInfo _bottomInfo;
+ 	mutable QPoint _lastMediaPosition;
+ 
++	// 关键词屏蔽（KeywordFilter）缓存，版本号变了才重算。
++	mutable int _keywordFilterVersion = -1;
++	mutable bool _hiddenByKeyword = false;
++
+ };
+ 
+ } // namespace HistoryView
+diff --git a/Telegram/SourceFiles/keyword_filter/keyword_filter.cpp b/Telegram/SourceFiles/keyword_filter/keyword_filter.cpp
+new file mode 100644
+index 0000000..355b736
+--- /dev/null
++++ b/Telegram/SourceFiles/keyword_filter/keyword_filter.cpp
+@@ -0,0 +1,334 @@
++/*
++This file is part of the 64Gram keyword filter mod,
++based on Telegram Desktop sources.
++
++For license and copyright information please follow this link:
++https://github.com/TDesktop-x64/tdesktop/blob/dev/LEGAL
++*/
++#include "keyword_filter/keyword_filter.h"
++
++#include "base/flat_map.h"
++#include "data/data_peer.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "main/main_session.h"
++#include "settings.h"
++
++#include <range/v3/algorithm/any_of.hpp>
++#include <range/v3/algorithm/find_if.hpp>
++
++#include <QtCore/QDir>
++#include <QtCore/QFile>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QRegularExpression>
++
++namespace KeywordFilter {
++namespace {
++
++struct RuleData {
++	QString text;          // 原文（显示/存储）
++	bool regex = false;
++	bool ignoreCase = true;
++	QString lowered;       // 非 regex + 忽略大小写时用
++	QRegularExpression re; // regex 模式下预编译
++};
++
++struct State {
++	std::vector<RuleData> global;
++	base::flat_map<uint64, std::vector<RuleData>> perPeer;
++	int version = 0;
++	bool loaded = false;
++	rpl::event_stream<> updates;
++};
++
++State &Data() {
++	static auto instance = State();
++	return instance;
++}
++
++QString Path() {
++	return cWorkingDir() + u"tdata/keyword_filter.json"_q;
++}
++
++RuleData Compile(const Rule &rule) {
++	auto data = RuleData{
++		.text = rule.text.trimmed(),
++		.regex = rule.regex,
++		.ignoreCase = rule.ignoreCase,
++	};
++	if (data.ignoreCase) {
++		data.lowered = data.text.toLower();
++	}
++	if (data.regex) {
++		auto flags = QRegularExpression::PatternOptions(
++			QRegularExpression::NoPatternOption);
++		if (data.ignoreCase) {
++			flags |= QRegularExpression::CaseInsensitiveOption;
++		}
++		data.re = QRegularExpression(data.text, flags);
++	}
++	return data;
++}
++
++void RebuildDerived(std::vector<RuleData> &list) {
++	for (auto &rule : list) {
++		rule = Compile({ rule.text, rule.regex, rule.ignoreCase });
++	}
++}
++
++void RebuildAllDerived() {
++	auto &state = Data();
++	RebuildDerived(state.global);
++	for (auto &[id, list] : state.perPeer) {
++		RebuildDerived(list);
++	}
++}
++
++Rule Unwrap(const RuleData &data) {
++	return { data.text, data.regex, data.ignoreCase };
++}
++
++void Load() {
++	auto &state = Data();
++	if (state.loaded) {
++		return;
++	}
++	state.loaded = true;
++	QFile file(Path());
++	if (!file.open(QIODevice::ReadOnly)) {
++		return;
++	}
++	const auto doc = QJsonDocument::fromJson(file.readAll());
++	const auto obj = doc.object();
++	const auto readList = [&](const QJsonValue &value) {
++		std::vector<RuleData> result;
++		for (const auto &entry : value.toArray()) {
++			// 兼容旧格式（纯字符串 = 忽略大小写的普通子串）。
++			if (entry.isString()) {
++				const auto s = entry.toString().trimmed();
++				if (!s.isEmpty()) {
++					result.push_back(Compile({ s, false, true }));
++				}
++				continue;
++			}
++			const auto o = entry.toObject();
++			const auto s = o.value(u"t"_q).toString().trimmed();
++			if (s.isEmpty()) {
++				continue;
++			}
++			result.push_back(Compile({
++				s,
++				o.value(u"r"_q).toBool(false),
++				o.value(u"i"_q).toBool(true),
++			}));
++		}
++		return result;
++	};
++	state.global = readList(obj.value(u"global"_q));
++	const auto peers = obj.value(u"peers"_q).toObject();
++	for (auto it = peers.begin(); it != peers.end(); ++it) {
++		const auto key = it.key().toULongLong();
++		if (key) {
++			state.perPeer[key] = readList(it.value());
++		}
++	}
++	RebuildAllDerived();
++	++state.version;
++}
++
++void Save() {
++	auto &state = Data();
++	const auto writeList = [](const std::vector<RuleData> &list) {
++		auto array = QJsonArray();
++		for (const auto &rule : list) {
++			auto o = QJsonObject();
++			o.insert(u"t"_q, rule.text);
++			o.insert(u"r"_q, rule.regex);
++			o.insert(u"i"_q, rule.ignoreCase);
++			array.append(o);
++		}
++		return array;
++	};
++	auto obj = QJsonObject();
++	obj.insert(u"global"_q, writeList(state.global));
++	auto peers = QJsonObject();
++	for (const auto &[id, list] : state.perPeer) {
++		if (!list.empty()) {
++			peers.insert(QString::number(id), writeList(list));
++		}
++	}
++	obj.insert(u"peers"_q, peers);
++	QDir().mkpath(cWorkingDir() + u"tdata"_q);
++	QFile file(Path());
++	if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++		file.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
++	}
++}
++
++void Changed() {
++	auto &state = Data();
++	Save();
++	++state.version;
++	state.updates.fire({});
++}
++
++bool MatchRule(const QString &loweredText, const QString &text, const RuleData &rule) {
++	if (rule.text.isEmpty()) {
++		return false;
++	}
++	if (rule.regex) {
++		return rule.re.match(text).hasMatch();
++	}
++	if (rule.ignoreCase) {
++		return loweredText.contains(rule.lowered);
++	}
++	return text.contains(rule.text);
++}
++
++} // namespace
++
++bool ShouldHide(not_null<HistoryItem*> item) {
++	Load();
++	auto &state = Data();
++	if (state.global.empty() && state.perPeer.empty()) {
++		return false;
++	}
++	const auto peerId = item->history()->peer->id.value;
++	const auto it = state.perPeer.find(peerId);
++	const auto &peerRules = (it != end(state.perPeer))
++		? it->second
++		: std::vector<RuleData>();
++	if (state.global.empty() && peerRules.empty()) {
++		return false;
++	}
++	const auto text = item->originalText().text;
++	if (text.isEmpty()) {
++		return false;
++	}
++	const auto lowered = text.toLower();
++	const auto matched = [&](const RuleData &rule) {
++		return MatchRule(lowered, text, rule);
++	};
++	return ranges::any_of(state.global, matched)
++		|| ranges::any_of(peerRules, matched);
++}
++
++void AddGlobal(const Rule &rule) {
++	Load();
++	auto &state = Data();
++	const auto k = rule.text.trimmed();
++	if (k.isEmpty()) {
++		return;
++	}
++	const auto it = ranges::find_if(state.global, [&](const RuleData &r) {
++		return r.text == k;
++	});
++	if (it != end(state.global)) {
++		*it = Compile({ k, rule.regex, rule.ignoreCase });
++	} else {
++		state.global.push_back(Compile({ k, rule.regex, rule.ignoreCase }));
++	}
++	Changed();
++}
++
++void AddForPeer(PeerId peerId, const Rule &rule) {
++	Load();
++	auto &state = Data();
++	const auto k = rule.text.trimmed();
++	const auto id = peerId.value;
++	if (k.isEmpty() || !id) {
++		return;
++	}
++	auto &list = state.perPeer[id];
++	const auto it = ranges::find_if(list, [&](const RuleData &r) {
++		return r.text == k;
++	});
++	if (it != end(list)) {
++		*it = Compile({ k, rule.regex, rule.ignoreCase });
++	} else {
++		list.push_back(Compile({ k, rule.regex, rule.ignoreCase }));
++	}
++	Changed();
++}
++
++void RemoveGlobal(const QString &keyword) {
++	Load();
++	auto &state = Data();
++	auto &list = state.global;
++	const auto it = ranges::find_if(list, [&](const RuleData &r) {
++		return r.text == keyword;
++	});
++	if (it != end(list)) {
++		list.erase(it);
++		Changed();
++	}
++}
++
++void RemoveForPeer(PeerId peerId, const QString &keyword) {
++	Load();
++	auto &state = Data();
++	const auto it = state.perPeer.find(peerId.value);
++	if (it == end(state.perPeer)) {
++		return;
++	}
++	auto &list = it->second;
++	const auto pos = ranges::find_if(list, [&](const RuleData &r) {
++		return r.text == keyword;
++	});
++	if (pos != end(list)) {
++		list.erase(pos);
++		Changed();
++	}
++}
++
++QVector<Rule> GlobalList() {
++	Load();
++	const auto &list = Data().global;
++	auto result = QVector<Rule>();
++	result.reserve(int(list.size()));
++	for (const auto &r : list) {
++		result.push_back(Unwrap(r));
++	}
++	return result;
++}
++
++QVector<Rule> PeerList(PeerId peerId) {
++	Load();
++	auto &state = Data();
++	const auto it = state.perPeer.find(peerId.value);
++	if (it == end(state.perPeer)) {
++		return {};
++	}
++	auto result = QVector<Rule>();
++	result.reserve(int(it->second.size()));
++	for (const auto &r : it->second) {
++		result.push_back(Unwrap(r));
++	}
++	return result;
++}
++
++QVector<PeerId> PeerIdsWithRules() {
++	Load();
++	auto &state = Data();
++	auto result = QVector<PeerId>();
++	result.reserve(int(state.perPeer.size()));
++	for (const auto &[id, list] : state.perPeer) {
++		if (!list.empty()) {
++			result.push_back(PeerId(id));
++		}
++	}
++	return result;
++}
++
++int Version() {
++	Load();
++	return Data().version;
++}
++
++rpl::producer<> Updates() {
++	return Data().updates.events();
++}
++
++} // namespace KeywordFilter
+diff --git a/Telegram/SourceFiles/keyword_filter/keyword_filter.h b/Telegram/SourceFiles/keyword_filter/keyword_filter.h
+new file mode 100644
+index 0000000..249a134
+--- /dev/null
++++ b/Telegram/SourceFiles/keyword_filter/keyword_filter.h
+@@ -0,0 +1,53 @@
++/*
++This file is part of the 64Gram keyword filter mod,
++based on Telegram Desktop sources.
++
++For license and copyright information please follow this link:
++https://github.com/TDesktop-x64/tdesktop/blob/dev/LEGAL
++*/
++#pragma once
++
++#include "base/basic_types.h"
++#include "data/data_peer_id.h"
++
++#include <QString>
++#include <QVector>
++#include <rpl/event_stream.h>
++#include <rpl/producer.h>
++
++class HistoryItem;
++
++// 本地关键词屏蔽（仿 AyuGram）。
++// 匹配到的消息在消息列表里不再渲染（HistoryView 层）。
++// 关键词分两组：全局 + 每个频道（PeerId）各自生效。
++namespace KeywordFilter {
++
++// 一条屏蔽规则：普通子串或正则，可选忽略大小写。
++struct Rule {
++	QString text;
++	bool regex = false;
++	bool ignoreCase = true;
++};
++
++// 判断该消息是否命中任一规则。
++// 文本来自 item->originalText()（正文 + media caption）。
++[[nodiscard]] bool ShouldHide(not_null<HistoryItem*> item);
++
++// 添加 / 更新（同文本已存在则更新标志位）。每次变更后 Version() 递增。
++void AddGlobal(const Rule &rule);
++void AddForPeer(PeerId peerId, const Rule &rule);
++void RemoveGlobal(const QString &keyword);
++void RemoveForPeer(PeerId peerId, const QString &keyword);
++
++[[nodiscard]] QVector<Rule> GlobalList();
++[[nodiscard]] QVector<Rule> PeerList(PeerId peerId);
++// 列出所有有规则的频道（PeerId），供管理界面遍历。
++[[nodiscard]] QVector<PeerId> PeerIdsWithRules();
++
++// 过滤规则版本号，元素用它做缓存失效。
++[[nodiscard]] int Version();
++
++// 任一变更都会触发。
++[[nodiscard]] rpl::producer<> Updates();
++
++} // namespace KeywordFilter
+diff --git a/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp
+new file mode 100644
+index 0000000..64d15ff
+--- /dev/null
++++ b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp
+@@ -0,0 +1,561 @@
++/*
++This file is part of the 64Gram keyword filter mod,
++based on Telegram Desktop sources.
++
++For license and copyright information please follow this link:
++https://github.com/TDesktop-x64/tdesktop/blob/dev/LEGAL
++*/
++#include "keyword_filter/keyword_scope_box.h"
++
++#include "keyword_filter/keyword_filter.h"
++
++#include "base/timer.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "main/main_session.h"
++#include "rpl/rpl.h"
++#include "ui/wrap/vertical_layout.h"
++#include "ui/layers/generic_box.h"
++#include "ui/layers/layer_widget.h"
++#include "ui/layers/show.h"
++#include "ui/abstract_button.h"
++#include "ui/widgets/checkbox.h"
++#include "ui/widgets/fields/input_field.h"
++#include "ui/widgets/labels.h"
++#include "ui/rp_widget.h"
++#include "styles/style_chat_helpers.h"
++#include "styles/style_layers.h"
++
++#include <QtCore/QRegularExpression>
++#include <QtGui/QPainter>
++
++namespace KeywordFilter {
++namespace {
++
++constexpr auto kTimeoutMs = 2 * crl::time(1000);
++
++// 行标题上的标志位提示（默认态不显示）。
++QString RuleSuffix(const Rule &rule) {
++	auto s = QString();
++	if (rule.regex) {
++		s += u" [正则]"_q;
++	}
++	if (!rule.ignoreCase) {
++		s += u" [区分大小写]"_q;
++	}
++	return s;
++}
++
++// 输入框 + 两个选项复选框（正则 / 忽略大小写）。
++void AddOptionCheckboxes(
++		not_null<Ui::GenericBox*> box,
++		bool regexOn,
++		bool ignoreCaseOn,
++		Ui::Checkbox **outRegex,
++		Ui::Checkbox **outIgnoreCase) {
++	*outRegex = box->addRow(object_ptr<Ui::Checkbox>(
++		box,
++		u"正则表达式"_q,
++		regexOn,
++		st::defaultBoxCheckbox));
++	*outIgnoreCase = box->addRow(object_ptr<Ui::Checkbox>(
++		box,
++		u"忽略大小写"_q,
++		ignoreCaseOn,
++		st::defaultBoxCheckbox));
++}
++
++[[nodiscard]] Rule RuleFrom(
++		const QString &text,
++		Ui::Checkbox *regex,
++		Ui::Checkbox *ignoreCase) {
++	return {
++		text.trimmed(),
++		regex->checked(),
++		ignoreCase->checked(),
++	};
++}
++
++// 正则模式时校验表达式合法性。
++[[nodiscard]] bool ValidateRule(
++		std::shared_ptr<Ui::Show> show,
++		const Rule &rule) {
++	if (rule.regex && !QRegularExpression(rule.text).isValid()) {
++		show->showToast(u"正则表达式无效：%1"_q.arg(rule.text));
++		return false;
++	}
++	return true;
++}
++
++// 分段切换按钮绘制：激活态蓝底白字，未激活灰底。
++void PaintTabButton(
++		not_null<Ui::AbstractButton*> button,
++		bool active,
++		const QString &text) {
++	auto p = QPainter(button);
++	const auto r = button->rect();
++	p.setRenderHint(QPainter::Antialiasing);
++	p.setPen(Qt::NoPen);
++	p.setBrush(active ? st::windowBgActive : st::windowBgOver);
++	p.drawRoundedRect(r, 8, 8);
++	p.setPen(active ? st::windowFgActive : st::windowFg);
++	p.setFont(st::boxLabel.style.font);
++	p.drawText(r, Qt::AlignCenter, text);
++}
++
++// 第二步：确认窗，只有「确认」按钮。2 秒超时 → 全局；点确认 → 仅当前频道。
++void ShowKeywordScopeBox(
++		std::shared_ptr<Ui::Show> show,
++		PeerId peerId,
++		const QString &channelName,
++		const Rule &rule) {
++	if (!show || !show->valid()) {
++		return;
++	}
++	auto init = [=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(u"关键词屏蔽"_q);
++		box->setWidth(st::boxWideWidth / 2);
++
++		const auto applied = box->lifetime().make_state<bool>(false);
++		const auto apply = [=](bool forPeer) {
++			if (*applied) {
++				return;
++			}
++			*applied = true;
++			if (forPeer) {
++				AddForPeer(peerId, rule);
++				show->showToast(
++					u"已在「%1」屏蔽关键词：%2"_q.arg(
++						channelName,
++						rule.text + RuleSuffix(rule)));
++			} else {
++				AddGlobal(rule);
++				show->showToast(
++					u"已全局屏蔽关键词：%1"_q.arg(
++						rule.text + RuleSuffix(rule)));
++			}
++			box->closeBox();
++		};
++		const auto applyPeer = [=] {
++			apply(true);
++		};
++		const auto applyGlobal = [=] {
++			apply(false);
++		};
++
++		// 2 秒倒计时：超时自动全局生效。
++		const auto timer = box->lifetime().make_state<base::Timer>(
++			applyGlobal);
++		timer->callOnce(kTimeoutMs);
++
++		box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			rpl::single(u"是否仅在当前频道生效？"_q),
++			st::boxLabel));
++
++		box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			rpl::single(
++				u"关键词「%1」，频道「%2」。2 秒内不确认将全局生效。"_q.arg(
++					rule.text + RuleSuffix(rule),
++					channelName)),
++			st::boxLabel));
++
++		box->addSkip(8);
++
++		box->addButton(rpl::single(u"确认"_q), applyPeer);
++	};
++
++	show->showBox(
++		object_ptr<Ui::GenericBox>(nullptr, std::move(init)),
++		Ui::LayerOption::CloseOther);
++}
++
++// 编辑单条规则：改词/改选项（确认）或删除。global = true 为全局规则，
++// 否则为 peerId 对应频道的规则。与右键菜单触发的编辑使用相同界面。
++void ShowKeywordEditBox(
++		std::shared_ptr<Ui::Show> show,
++		bool global,
++		PeerId peerId,
++		const QString &peerName,
++		const Rule &rule) {
++	if (!show || !show->valid()) {
++		return;
++	}
++	auto init = [=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(u"编辑关键词"_q);
++		box->setWidth(st::boxWideWidth / 2);
++
++		box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			rpl::single(global
++				? u"全局规则（所有聊天生效）"_q
++				: u"频道规则：「%1」"_q.arg(peerName)),
++			st::boxLabel));
++
++		const auto input = box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			Ui::InputField::Mode::SingleLine,
++			rpl::single(u"输入要屏蔽的关键词"_q),
++			rule.text));
++
++		auto *regexCheck = static_cast<Ui::Checkbox*>(nullptr);
++		auto *ignoreCaseCheck = static_cast<Ui::Checkbox*>(nullptr);
++		AddOptionCheckboxes(
++			box,
++			rule.regex,
++			rule.ignoreCase,
++			&regexCheck,
++			&ignoreCaseCheck);
++
++		box->addSkip(8);
++
++		const auto done = box->lifetime().make_state<bool>(false);
++		const auto remove = [=] {
++			if (*done) {
++				return;
++			}
++			*done = true;
++			if (global) {
++				RemoveGlobal(rule.text);
++				show->showToast(u"已删除全局关键词：%1"_q.arg(rule.text));
++			} else {
++				RemoveForPeer(peerId, rule.text);
++				show->showToast(
++					u"已删除「%1」的关键词：%2"_q.arg(peerName, rule.text));
++			}
++			box->closeBox();
++		};
++		const auto applyEdit = [=] {
++			if (*done) {
++				return;
++			}
++			const auto updated = RuleFrom(
++				input->getLastText(),
++				regexCheck,
++				ignoreCaseCheck);
++			if (updated.text.isEmpty()) {
++				// 清空确认视为放弃编辑：不动规则，只关窗。
++				box->closeBox();
++				return;
++			}
++			if (!ValidateRule(show, updated)) {
++				return;
++			}
++			if (updated.text == rule.text
++				&& updated.regex == rule.regex
++				&& updated.ignoreCase == rule.ignoreCase) {
++				// 无任何改动：视同放弃，不做操作。
++				box->closeBox();
++				return;
++			}
++			*done = true;
++			if (global) {
++				RemoveGlobal(rule.text);
++				AddGlobal(updated);
++				show->showToast(
++					u"已修改全局关键词：%1 → %2"_q.arg(
++						rule.text,
++						updated.text + RuleSuffix(updated)));
++			} else {
++				RemoveForPeer(peerId, rule.text);
++				AddForPeer(peerId, updated);
++				show->showToast(
++					u"已修改「%1」关键词：%2 → %3"_q.arg(
++						peerName,
++						rule.text,
++						updated.text + RuleSuffix(updated)));
++			}
++			box->closeBox();
++		};
++
++		box->addButton(rpl::single(u"确认"_q), applyEdit);
++		box->addButton(rpl::single(u"删除"_q), remove);
++	};
++
++	show->showBox(
++		object_ptr<Ui::GenericBox>(nullptr, std::move(init)),
++		Ui::LayerOption::KeepOther);
++}
++
++} // namespace
++
++void ShowKeywordBlockBox(
++		std::shared_ptr<Ui::Show> show,
++		not_null<HistoryItem*> item,
++		const QString &prefill) {
++	if (!show || !show->valid()) {
++		return;
++	}
++	const auto peerId = item->history()->peer->id;
++	const auto channelName = item->history()->peer->name();
++
++	// 选中文本可能带换行，压平成单行方便修改。
++	const auto preset = QString(prefill)
++		.replace('\n', u" "_q)
++		.replace('\r', QString())
++		.trimmed();
++
++	auto init = [=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(u"关键词屏蔽"_q);
++		box->setWidth(st::boxWideWidth / 2);
++
++		const auto input = box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			Ui::InputField::Mode::SingleLine,
++			rpl::single(u"输入要屏蔽的关键词"_q),
++			preset));
++
++		auto *regexCheck = static_cast<Ui::Checkbox*>(nullptr);
++		auto *ignoreCaseCheck = static_cast<Ui::Checkbox*>(nullptr);
++		AddOptionCheckboxes(box, false, true, &regexCheck, &ignoreCaseCheck);
++
++		box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			rpl::single(u"命中关键词的消息将不再显示。"_q),
++			st::boxLabel));
++
++		box->addSkip(8);
++
++		box->addButton(rpl::single(u"确认"_q), [=] {
++			const auto rule = RuleFrom(
++				input->getLastText(),
++				regexCheck,
++				ignoreCaseCheck);
++			if (rule.text.isEmpty()) {
++				return;
++			}
++			if (!ValidateRule(show, rule)) {
++				return;
++			}
++			ShowKeywordScopeBox(show, peerId, channelName, rule);
++		});
++	};
++
++	show->showBox(
++		object_ptr<Ui::GenericBox>(nullptr, std::move(init)),
++		Ui::LayerOption::KeepOther);
++}
++
++void ShowKeywordManagerBox(
++		std::shared_ptr<Ui::Show> show,
++		not_null<Main::Session*> session) {
++	if (!show || !show->valid()) {
++		return;
++	}
++	auto init = [=](not_null<Ui::GenericBox*> box) {
++		box->setTitle(u"关键词屏蔽"_q);
++		box->setWidth(st::boxWideWidth);
++
++		const auto input = box->addRow(object_ptr<Ui::InputField>(
++			box,
++			st::defaultInputField,
++			Ui::InputField::Mode::SingleLine,
++			rpl::single(u"输入要全局屏蔽的关键词"_q),
++			QString()));
++
++		auto *regexCheck = static_cast<Ui::Checkbox*>(nullptr);
++		auto *ignoreCaseCheck = static_cast<Ui::Checkbox*>(nullptr);
++		AddOptionCheckboxes(box, false, true, &regexCheck, &ignoreCaseCheck);
++
++		box->addRow(object_ptr<Ui::FlatLabel>(
++			box,
++			rpl::single(u"命中关键词的消息将不再显示。"_q),
++			st::boxLabel));
++
++		box->addSkip(4);
++
++		const auto content = box->verticalLayout();
++		const auto host = box->lifetime()
++			.make_state<QPointer<Ui::VerticalLayout>>();
++
++		const auto addRuleRow = [=](
++				not_null<Ui::VerticalLayout*> target,
++				const QString &title,
++				Fn<void()> edit) {
++			const auto row = target->add(
++				object_ptr<Ui::AbstractButton>(target));
++			const auto label = Ui::CreateChild<Ui::FlatLabel>(
++				row,
++				rpl::single(title),
++				st::boxLabel);
++			const auto hint = Ui::CreateChild<Ui::FlatLabel>(
++				row,
++				rpl::single(u"点击编辑"_q),
++				st::boxLabel);
++			const auto rowHeight = std::max(
++				label->height(),
++				hint->height()) + 8;
++			row->sizeValue(
++			) | rpl::on_next([=](QSize size) {
++				row->resize(size.width(), rowHeight);
++				label->moveToLeft(0, 4, size.width());
++				hint->moveToRight(0, 4, size.width());
++			}, row->lifetime());
++			row->setClickedCallback(edit);
++		};
++
++		// 下半区切换：0 = 全局生效，1 = 对应频道生效。默认显示全局。
++		const auto tab = box->lifetime().make_state<int>(0);
++		const auto globalCount = box->lifetime().make_state<int>(0);
++		const auto peerCount = box->lifetime().make_state<int>(0);
++		const auto globalTabText = box->lifetime()
++			.make_state<QString>(u"全局生效"_q);
++		const auto peerTabText = box->lifetime()
++			.make_state<QString>(u"频道生效"_q);
++
++		const auto tabs = box->addRow(object_ptr<Ui::RpWidget>(box));
++		const auto tabGlobal = Ui::CreateChild<Ui::AbstractButton>(tabs);
++		const auto tabPeer = Ui::CreateChild<Ui::AbstractButton>(tabs);
++		tabGlobal->paintRequest(
++		) | rpl::on_next([=] {
++			PaintTabButton(tabGlobal, *tab == 0, *globalTabText);
++		}, tabGlobal->lifetime());
++		tabPeer->paintRequest(
++		) | rpl::on_next([=] {
++			PaintTabButton(tabPeer, *tab == 1, *peerTabText);
++		}, tabPeer->lifetime());
++		tabs->sizeValue(
++		) | rpl::on_next([=](QSize size) {
++			const auto h = 34;
++			tabs->resize(size.width(), h);
++			const auto half = size.width() / 2;
++			tabGlobal->setGeometry(0, 0, half - 2, h);
++			tabPeer->setGeometry(half + 2, 0, size.width() - half - 2, h);
++		}, tabs->lifetime());
++
++		const auto rebuild = [=] {
++			if (*host) {
++				(*host)->deleteLater();
++			}
++			const auto list = content->add(
++				object_ptr<Ui::VerticalLayout>(content),
++				QMargins(0, 0, 0, 0));
++			*host = list;
++
++			const auto refreshTabTexts = [=] {
++				*globalTabText = u"全局生效 (%1)"_q.arg(*globalCount);
++				*peerTabText = u"频道生效 (%1)"_q.arg(*peerCount);
++				tabGlobal->update();
++				tabPeer->update();
++			};
++
++			const auto rules = GlobalList();
++			*globalCount = rules.size();
++			const auto peerIds = PeerIdsWithRules();
++			auto total = 0;
++			for (const auto peerId : peerIds) {
++				total += PeerList(peerId).size();
++			}
++			*peerCount = total;
++			refreshTabTexts();
++
++			if (*tab == 0) {
++				if (rules.isEmpty()) {
++					list->add(object_ptr<Ui::FlatLabel>(
++						list,
++						rpl::single(u"暂无全局规则。"_q),
++						st::boxLabel));
++				} else {
++					for (const auto &rule : rules) {
++						addRuleRow(
++							list,
++							rule.text + RuleSuffix(rule),
++							[=] {
++								ShowKeywordEditBox(
++									show,
++									true,
++									PeerId(0),
++									QString(),
++									rule);
++							});
++					}
++				}
++			} else {
++				if (peerIds.isEmpty()) {
++					list->add(object_ptr<Ui::FlatLabel>(
++						list,
++						rpl::single(u"暂无频道规则。"_q),
++						st::boxLabel));
++				} else {
++					for (const auto &peerId : peerIds) {
++						const auto peer
++							= session->data().peerLoaded(peerId);
++						const auto name = peer
++							? peer->name()
++							: u"ID %1"_q.arg(peerId.value);
++						for (const auto &rule : PeerList(peerId)) {
++							addRuleRow(
++								list,
++								u"「%1」：%2"_q.arg(
++									name,
++									rule.text + RuleSuffix(rule)),
++								[=] {
++									ShowKeywordEditBox(
++										show,
++										false,
++										peerId,
++										name,
++										rule);
++								});
++						}
++					}
++				}
++			}
++		};
++
++		tabGlobal->setClickedCallback([=] {
++			if (*tab != 0) {
++				*tab = 0;
++				tabGlobal->update();
++				tabPeer->update();
++				rebuild();
++			}
++		});
++		tabPeer->setClickedCallback([=] {
++			if (*tab != 1) {
++				*tab = 1;
++				tabGlobal->update();
++				tabPeer->update();
++				rebuild();
++			}
++		});
++
++		rebuild();
++		KeywordFilter::Updates(
++		) | rpl::on_next(rebuild, box->lifetime());
++
++		box->addSkip(8);
++
++		box->addButton(rpl::single(u"添加"_q), [=] {
++			const auto rule = RuleFrom(
++				input->getLastText(),
++				regexCheck,
++				ignoreCaseCheck);
++			if (rule.text.isEmpty()) {
++				return;
++			}
++			if (!ValidateRule(show, rule)) {
++				return;
++			}
++			input->setText(QString());
++			AddGlobal(rule);
++			show->showToast(
++				u"已全局屏蔽关键词：%1"_q.arg(
++					rule.text + RuleSuffix(rule)));
++		});
++		box->addButton(rpl::single(u"关闭"_q), [=] {
++			box->closeBox();
++		});
++	};
++
++	show->showBox(
++		object_ptr<Ui::GenericBox>(nullptr, std::move(init)),
++		Ui::LayerOption::CloseOther);
++}
++
++} // namespace KeywordFilter
+diff --git a/Telegram/SourceFiles/keyword_filter/keyword_scope_box.h b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.h
+new file mode 100644
+index 0000000..0a4c4a3
+--- /dev/null
++++ b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.h
+@@ -0,0 +1,40 @@
++/*
++This file is part of the 64Gram keyword filter mod,
++based on Telegram Desktop sources.
++
++For license and copyright information please follow this link:
++https://github.com/TDesktop-x64/tdesktop/blob/dev/LEGAL
++*/
++#pragma once
++
++#include "ui/layers/generic_box.h"
++
++#include <QString>
++
++class HistoryItem;
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Ui {
++class Show;
++} // namespace Ui
++
++namespace KeywordFilter {
++
++// 第一步：输入（自动填入选中文本，可修改）关键词，点「确认」。
++// 第二步：弹出确认窗「是否仅在当前频道生效？」，只有「确认」按钮：
++//   - 2 秒内点「确认」→ 仅当前频道生效
++//   - 2 秒内不点 → 自动按全局规则生效并关闭
++void ShowKeywordBlockBox(
++    std::shared_ptr<Ui::Show> show,
++    not_null<HistoryItem*> item,
++    const QString &prefill);
++
++// 设置界面入口：管理全部关键词（手动添加/删除全局与频道规则）。
++void ShowKeywordManagerBox(
++    std::shared_ptr<Ui::Show> show,
++    not_null<Main::Session*> session);
++
++} // namespace KeywordFilter
+diff --git a/Telegram/SourceFiles/settings/sections/settings_main.cpp b/Telegram/SourceFiles/settings/sections/settings_main.cpp
+index e36763f..94b0b8a 100644
+--- a/Telegram/SourceFiles/settings/sections/settings_main.cpp
++++ b/Telegram/SourceFiles/settings/sections/settings_main.cpp
+@@ -34,6 +34,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "info/profile/info_profile_values.h"
+ #include "info/stories/info_stories_widget.h"
+ #include "info/info_memento.h"
++#include "keyword_filter/keyword_scope_box.h" // 64Gram keyword filter.
+ #include "lang/lang_cloud_manager.h"
+ #include "lang/lang_instance.h"
+ #include "lang/lang_keys.h"
+@@ -370,6 +371,18 @@ void BuildSectionButtons(SectionBuilder &builder) {
+ 	const auto controller = builder.controller();
+ 	const auto showOther = builder.showOther();
+ 
++	// 64Gram keyword filter: management entry, first item in settings.
++	builder.addButton({
++		.title = rpl::single(u"关键词屏蔽"_q),
++		.icon = { &st::menuIconTagFilter },
++		.onClick = [=] {
++			KeywordFilter::ShowKeywordManagerBox(
++				controller->uiShow(),
++				session);
++		},
++		.keywords = { u"keyword"_q, u"filter"_q, u"block"_q, u"屏蔽"_q },
++	});
++
+ 	if (!session->supportMode()) {
+ 		builder.addButton({
+ 			.title = tr::lng_settings_my_account(),
