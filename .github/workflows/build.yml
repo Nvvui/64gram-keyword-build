@@ -213,7 +213,14 @@ jobs:
           rem local/lib/avif.lib) and the Telegram Release link then dies with
           rem LNK1181 on ...\plugins\tls\qschannelbackend.lib and
           rem ...\libavif\Release\avif.lib.
+          rem
+          rem SKIP_DUMPSYMS=1: the Release pass of breakpad builds dump_syms,
+          rem which needs ATL (atlbase.h/atlcomcli.h). The VS image on this
+          rem runner has no VC\atlmfc directory, so it dies with C1083.
+          rem prepare.py itself gates that step on SKIP_DUMPSYMS and notes
+          rem "not used by Telegram".
           set CARGO_INCREMENTAL=0
+          set SKIP_DUMPSYMS=1
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
       - name: Fix pinned serde if hook missed.
@@ -230,12 +237,15 @@ jobs:
             }
           }
           Write-Host "patched files: $hit"
-          if ($hit -eq 0) { exit 1 }
+          # Never fail here - this is a best-effort fallback. The real serde
+          # fix is injected into prepare.py, so a Libraries failure is usually
+          # something else entirely (and we still want the retry step to run).
 
       - name: Libraries (retry).
         if: steps.libs.outcome == 'failure'
         run: |
           set CARGO_INCREMENTAL=0
+          set SKIP_DUMPSYMS=1
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
       - name: Verify serde is not pinned.
