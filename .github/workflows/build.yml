@@ -156,14 +156,39 @@ jobs:
       - name: Detect CMake generator.
         shell: pwsh
         run: |
-          $lines = cmake --help | Select-String -Pattern 'Visual Studio 1[0-9] 20[0-9][0-9]'
-          if (-not $lines) { throw "No Visual Studio generator reported by cmake --help" }
-          # Lines look like: "* Visual Studio 18 2026        = Generates ..."
-          $raw = ($lines | Select-Object -Last 1).Line
-          $gen = (($raw -split '=')[0]) -replace '^\s*\*?\s*', ''
-          $gen = $gen.Trim()
-          if (-not $gen) { throw "Failed to parse generator name from: $raw" }
-          Write-Host "generator: [$gen]"
+          # `cmake --help` prints every generator it knows about, including ones
+          # that are NOT installed on this machine (it is a static list, newest
+          # first). So parsing the text alone is useless - probe each candidate
+          # with a throwaway project and keep the first that really configures.
+          $m = cmake --help |
+            Select-String -Pattern '(Visual Studio \d+ \d{4})\s*='
+          $cands = @($m | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique)
+          if (-not $cands) { throw "No Visual Studio generator reported by cmake --help" }
+          Write-Host "candidates: $($cands -join ' | ')"
+
+          $probe = Join-Path $env:RUNNER_TEMP 'genprobe'
+          Remove-Item $probe -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $probe | Out-Null
+          Set-Content -Path (Join-Path $probe 'CMakeLists.txt') -Encoding ascii -Value @(
+            'cmake_minimum_required(VERSION 3.16)',
+            'project(genprobe CXX)'
+          )
+
+          $gen = $null
+          foreach ($c in $cands) {
+            $bd = Join-Path $probe ('b' + ($c -replace '[^A-Za-z0-9]', '_'))
+            $out = & cmake -G $c -A x64 -S $probe -B $bd 2>&1
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "accepted: [$c]"
+              $gen = $c
+              break
+            }
+            $why = $out | Select-String -SimpleMatch 'could not find' | Select-Object -First 1
+            Write-Host "rejected: [$c] $why"
+          }
+          if (-not $gen) {
+            throw "No usable Visual Studio generator among: $($cands -join ', ')"
+          }
           "CMAKE_GEN=$gen" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Patch prepare.py (unpin yanked serde).
@@ -253,13 +278,15 @@ jobs:
 
       - name: Telegram Desktop build.
         run: |
+          echo GENERATOR=%CMAKE_GEN%
           cd %TBUILD%\%REPO_NAME%\Telegram
           call configure.bat ^
-            -G "%CMAKE_GEN%" -Ax64 ^
+            -G "%CMAKE_GEN%" -A x64 ^
             -D TDESKTOP_API_TEST=ON ^
             -D CMAKE_CONFIGURATION_TYPES=Release ^
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          if errorlevel 1 exit /b 1
           cmake --build ..\out --config Release --parallel
 
       - name: Move artifact.
