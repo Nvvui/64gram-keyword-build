@@ -153,6 +153,19 @@ jobs:
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
 
+      - name: Detect CMake generator.
+        shell: pwsh
+        run: |
+          $lines = cmake --help | Select-String -Pattern 'Visual Studio 1[0-9] 20[0-9][0-9]'
+          if (-not $lines) { throw "No Visual Studio generator reported by cmake --help" }
+          # Lines look like: "* Visual Studio 18 2026        = Generates ..."
+          $raw = ($lines | Select-Object -Last 1).Line
+          $gen = (($raw -split '=')[0]) -replace '^\s*\*?\s*', ''
+          $gen = $gen.Trim()
+          if (-not $gen) { throw "Failed to parse generator name from: $raw" }
+          Write-Host "generator: [$gen]"
+          "CMAKE_GEN=$gen" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Patch prepare.py (unpin yanked serde).
         shell: pwsh
         run: |
@@ -242,6 +255,7 @@ jobs:
         run: |
           cd %TBUILD%\%REPO_NAME%\Telegram
           call configure.bat ^
+            -G "%CMAKE_GEN%" -Ax64 ^
             -D TDESKTOP_API_TEST=ON ^
             -D CMAKE_CONFIGURATION_TYPES=Release ^
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
