@@ -207,8 +207,14 @@ jobs:
         id: libs
         continue-on-error: true
         run: |
+          rem Do NOT pass skip-release here. prepare.py scopes the Release pass
+          rem of Qt (and libavif, LzmaLib) under a "release:" block, so skipping
+          rem it leaves Debug-only libs (qschannelbackendd.lib, qjpegd.lib,
+          rem local/lib/avif.lib) and the Telegram Release link then dies with
+          rem LNK1181 on ...\plugins\tls\qschannelbackend.lib and
+          rem ...\libavif\Release\avif.lib.
           set CARGO_INCREMENTAL=0
-          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
       - name: Fix pinned serde if hook missed.
         if: steps.libs.outcome == 'failure'
@@ -230,7 +236,7 @@ jobs:
         if: steps.libs.outcome == 'failure'
         run: |
           set CARGO_INCREMENTAL=0
-          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
       - name: Verify serde is not pinned.
         shell: pwsh
@@ -275,6 +281,31 @@ jobs:
             exit 1
           fi
           echo "Qt package config OK: $cfg"
+
+      - name: Check Release libraries exist.
+        shell: pwsh
+        run: |
+          $libs = "$env:LibrariesPath"
+          $missing = @()
+
+          $avif = Join-Path $libs 'libavif\Release\avif.lib'
+          if (-not (Test-Path $avif)) { $missing += $avif }
+
+          # static Qt plugins must be linked by their non-debug names
+          $tls = Get-ChildItem (Join-Path $libs 'Qt-*\plugins\tls') -Filter *.lib -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'd\.lib$' }
+          if (-not $tls) { $missing += "$libs\Qt-*\plugins\tls\<name>.lib (release)" }
+
+          Get-ChildItem (Join-Path $libs 'Qt-*\plugins\tls') -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "tls plugin: $_" }
+
+          if ($missing) {
+            Write-Host "ERROR: Release libraries are missing - the Libraries step"
+            Write-Host "was probably run with skip-release (Debug-only build)."
+            $missing | ForEach-Object { Write-Host "  MISSING: $_" }
+            exit 1
+          }
+          Write-Host "Release libraries OK: avif.lib + release Qt tls plugin present"
 
       - name: Telegram Desktop build.
         run: |
