@@ -280,8 +280,12 @@ jobs:
         run: |
           echo GENERATOR=%CMAKE_GEN%
           cd %TBUILD%\%REPO_NAME%\Telegram
+          rem NOTE: -Ax64 MUST stay glued together. cmake/run_cmake.py eats any
+          rem bare "x64"/"x86"/"arm" token as its own switch and then refuses to
+          rem combine it with an explicit -G ("x86/x64/arm switch is supported
+          rem only with Visual Studio"). Attached form is passed straight through.
           call configure.bat ^
-            -G "%CMAKE_GEN%" -A x64 ^
+            -G "%CMAKE_GEN%" -Ax64 ^
             -D TDESKTOP_API_TEST=ON ^
             -D CMAKE_CONFIGURATION_TYPES=Release ^
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
