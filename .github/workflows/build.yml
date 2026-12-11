@@ -204,17 +204,24 @@ jobs:
           Write-Host "prepare.py patched: wallet-engine will unpin serde after applying its patch"
 
           # Qt stage installs twice but the second pair omits --config, which for
-          # Ninja Multi-Config means "Debug" again - so the Release plugins are
-          # built (qschannelbackend.lib at [2052/2068]) yet never installed, and
-          # the Telegram Release link then dies on LNK1181. Pin it explicitly.
+          # Ninja Multi-Config means "Debug" again - so the non-debug plugins are
+          # built yet never installed, and the Telegram Release link then dies on
+          # LNK1181 for qschannelbackend.lib.
+          # The non-debug config is NOT called "Release": Qt's -debug-and-release
+          # with -force-debug-info produces CMAKE_CONFIGURATION_TYPES=Debug;RelWithDebInfo,
+          # so hardcoding --config Release dies with
+          #   ninja: error: loading 'build-Release.ninja': ... not found
+          # Probe the generated ninja files instead.
           $eol = if ($new.Contains("`r`n")) { "`r`n" } else { "`n" }
           $dbg = "    cmake --build . --config Debug" + $eol + "    cmake --install . --config Debug" + $eol
           $qtOld = $dbg + "    cmake --build ." + $eol + "    cmake --install ." + $eol
-          $qtNew = $dbg + "    cmake --build . --config Release" + $eol + "    cmake --install . --config Release" + $eol
+          $qtNew = $dbg +
+            '    if exist build-RelWithDebInfo.ninja (cmake --build . --config RelWithDebInfo && cmake --install . --config RelWithDebInfo)' + $eol +
+            '    if not exist build-RelWithDebInfo.ninja if exist build-Release.ninja (cmake --build . --config Release && cmake --install . --config Release)' + $eol
           if (-not $new.Contains($qtOld)) { throw "Qt release install anchor not found in prepare.py" }
           $new = $new.Replace($qtOld, $qtNew)
           Set-Content $py $new -NoNewline
-          Write-Host "prepare.py patched: Qt stage will now build+install the Release pass too"
+          Write-Host "prepare.py patched: Qt stage will build+install the non-debug config too"
 
       - name: Libraries.
         id: libs
@@ -252,14 +259,12 @@ jobs:
           Write-Host "patched files: $hit"
           # Never fail here - this is a best-effort fallback. The real serde
           # fix is injected into prepare.py, so a Libraries failure is usually
-          # something else entirely (and we still want the retry step to run).
-
-      - name: Libraries (retry).
-        if: steps.libs.outcome == 'failure'
-        run: |
-          set CARGO_INCREMENTAL=0
-          set SKIP_DUMPSYMS=1
-          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
+          # something else entirely.
+          #
+          # NOTE: the old "Libraries (retry)" step is gone on purpose. prepare.py
+          # is already patched by the time Libraries runs, so a rerun cannot fix
+          # anything - it only burned another ~2.5h before dying on the same
+          # error (e.g. ninja: loading 'build-Release.ninja').
 
       - name: Verify serde is not pinned.
         shell: pwsh
@@ -305,7 +310,7 @@ jobs:
           fi
           echo "Qt package config OK: $cfg"
 
-      - name: Ensure Qt Release libs are installed.
+      - name: Ensure Qt non-debug libs are installed.
         shell: pwsh
         run: |
           $libs = "$env:LibrariesPath"
@@ -320,7 +325,7 @@ jobs:
           }
 
           # prepare.py patched above should have done this. Fall back to an
-          # incremental Release build+install in the Qt source tree instead of
+          # incremental non-debug build+install in the Qt source tree instead of
           # burning another full Libraries run.
           $base = "$env:TBUILD\$env:REPO_NAME\Telegram\build\prepare"
           $qt = Get-ChildItem $base -Directory -Filter 'qt_*' -ErrorAction SilentlyContinue |
@@ -329,10 +334,22 @@ jobs:
           Write-Host "Qt source: $($qt.FullName)"
           Push-Location $qt.FullName
           try {
-            cmake --build . --config Release
-            if ($LASTEXITCODE -ne 0) { throw "Qt Release build failed ($LASTEXITCODE)" }
-            cmake --install . --config Release
-            if ($LASTEXITCODE -ne 0) { throw "Qt Release install failed ($LASTEXITCODE)" }
+            # Qt's non-debug config here is RelWithDebInfo, not Release; pick
+            # whichever ninja file actually exists.
+            $cfg = $null
+            foreach ($c in @('RelWithDebInfo', 'Release')) {
+              if (Test-Path (Join-Path $qt.FullName ('build-' + $c + '.ninja'))) { $cfg = $c; break }
+            }
+            if (-not $cfg) {
+              Get-ChildItem $qt.FullName -Filter 'build-*.ninja' | Select-Object -ExpandProperty Name |
+                ForEach-Object { Write-Host "  ninja: $_" }
+              throw "no non-debug build-<config>.ninja in $($qt.FullName)"
+            }
+            Write-Host "non-debug config: $cfg"
+            cmake --build . --config $cfg
+            if ($LASTEXITCODE -ne 0) { throw "Qt $cfg build failed ($LASTEXITCODE)" }
+            cmake --install . --config $cfg
+            if ($LASTEXITCODE -ne 0) { throw "Qt $cfg install failed ($LASTEXITCODE)" }
           } finally {
             Pop-Location
           }
