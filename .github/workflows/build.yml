@@ -203,6 +203,19 @@ jobs:
           Set-Content $py $new -NoNewline
           Write-Host "prepare.py patched: wallet-engine will unpin serde after applying its patch"
 
+          # Qt stage installs twice but the second pair omits --config, which for
+          # Ninja Multi-Config means "Debug" again - so the Release plugins are
+          # built (qschannelbackend.lib at [2052/2068]) yet never installed, and
+          # the Telegram Release link then dies on LNK1181. Pin it explicitly.
+          $eol = if ($new.Contains("`r`n")) { "`r`n" } else { "`n" }
+          $dbg = "    cmake --build . --config Debug" + $eol + "    cmake --install . --config Debug" + $eol
+          $qtOld = $dbg + "    cmake --build ." + $eol + "    cmake --install ." + $eol
+          $qtNew = $dbg + "    cmake --build . --config Release" + $eol + "    cmake --install . --config Release" + $eol
+          if (-not $new.Contains($qtOld)) { throw "Qt release install anchor not found in prepare.py" }
+          $new = $new.Replace($qtOld, $qtNew)
+          Set-Content $py $new -NoNewline
+          Write-Host "prepare.py patched: Qt stage will now build+install the Release pass too"
+
       - name: Libraries.
         id: libs
         continue-on-error: true
@@ -292,6 +305,38 @@ jobs:
           fi
           echo "Qt package config OK: $cfg"
 
+      - name: Ensure Qt Release libs are installed.
+        shell: pwsh
+        run: |
+          $libs = "$env:LibrariesPath"
+          # Look for the exact file the Release link asks for. Do NOT test
+          # "name -notmatch 'd\.lib$'": qschannelbackend.lib itself ends with
+          # "d.lib" (backen|d.lib), so that regex throws the release lib away
+          # and reports a false miss.
+          $rel = @(Get-ChildItem (Join-Path $libs 'Qt-*\plugins\tls\qschannelbackend.lib') -ErrorAction SilentlyContinue)
+          if ($rel) {
+            Write-Host "release Qt tls plugin already installed: $($rel[0].FullName)"
+            exit 0
+          }
+
+          # prepare.py patched above should have done this. Fall back to an
+          # incremental Release build+install in the Qt source tree instead of
+          # burning another full Libraries run.
+          $base = "$env:TBUILD\$env:REPO_NAME\Telegram\build\prepare"
+          $qt = Get-ChildItem $base -Directory -Filter 'qt_*' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $qt) { throw "Qt source directory not found under $base" }
+          Write-Host "Qt source: $($qt.FullName)"
+          Push-Location $qt.FullName
+          try {
+            cmake --build . --config Release
+            if ($LASTEXITCODE -ne 0) { throw "Qt Release build failed ($LASTEXITCODE)" }
+            cmake --install . --config Release
+            if ($LASTEXITCODE -ne 0) { throw "Qt Release install failed ($LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
+
       - name: Check Release libraries exist.
         shell: pwsh
         run: |
@@ -301,13 +346,18 @@ jobs:
           $avif = Join-Path $libs 'libavif\Release\avif.lib'
           if (-not (Test-Path $avif)) { $missing += $avif }
 
-          # static Qt plugins must be linked by their non-debug names
-          $tls = Get-ChildItem (Join-Path $libs 'Qt-*\plugins\tls') -Filter *.lib -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch 'd\.lib$' }
-          if (-not $tls) { $missing += "$libs\Qt-*\plugins\tls\<name>.lib (release)" }
-
-          Get-ChildItem (Join-Path $libs 'Qt-*\plugins\tls') -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "tls plugin: $_" }
+          # The Release link asks for these exact names. Note the glob must sit
+          # in the LAST segment: with a mid-path wildcard ("Qt-*\plugins\tls")
+          # Get-ChildItem returns the tls directory item itself and matches
+          # nothing. Also never filter with 'd\.lib$' - qschannelbackend.lib
+          # ends with "d.lib" too (backen|d.lib) and would be dropped.
+          $need = @('qschannelbackend.lib', 'qcertonlybackend.lib')
+          $tlsAll = @(Get-ChildItem (Join-Path $libs 'Qt-*\plugins\tls\*.lib') -ErrorAction SilentlyContinue)
+          foreach ($n in $need) {
+            $hit = @($tlsAll | Where-Object { $_.Name -eq $n })
+            if (-not $hit) { $missing += "$libs\Qt-*\plugins\tls\$n" }
+          }
+          $tlsAll | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "tls plugin: $_" }
 
           if ($missing) {
             Write-Host "ERROR: Release libraries are missing - the Libraries step"
