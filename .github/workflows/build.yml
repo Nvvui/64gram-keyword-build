@@ -375,7 +375,15 @@ jobs:
           Write-Host ('Libraries tree = {0:N2} GB' -f $size)
           # No compression on purpose: .lib/.h compress poorly and a plain tar is
           # far faster than zip for several GB.
-          & tar -c -f $tar -C "$env:TBUILD" Libraries
+          # TBuild\ThirdParty\python is included when present: it is a venv made
+          # by prepare.py's `python` stage and cmake's FindPython3 wants it, but
+          # it sits outside Libraries so it would otherwise be lost.
+          $extra = @()
+          if (Test-Path "$env:TBUILD\ThirdParty\python") {
+            $extra += 'ThirdParty\python'
+            Write-Host "including ThirdParty\python"
+          }
+          & tar -c -f $tar -C "$env:TBUILD" Libraries @extra
           if ($LASTEXITCODE -ne 0) { throw "tar pack failed ($LASTEXITCODE)" }
           Write-Host ('libraries.tar = {0:N2} GB' -f ((Get-Item $tar).Length / 1GB))
 
@@ -549,6 +557,47 @@ jobs:
           $avif = Join-Path $real 'Libraries\win64\libavif\Release\avif.lib'
           if (-not (Test-Path $avif)) { throw "avif.lib missing after unpack" }
           Write-Host "unpacked OK: $($qt[0].Name)"
+
+      - name: Ensure ThirdParty python venv.
+        shell: pwsh
+        run: |
+          # prepare.py's `python` stage creates this venv during the Libraries
+          # run, but it lives in TBuild\ThirdParty, not TBuild\Libraries, so it
+          # is not inside the libs-win64 artifact. When that artifact is reused
+          # (inputs.libs_run_id) configure then dies with:
+          #   Could NOT find Python3 (missing: Interpreter)
+          #   Interpreter: Cannot run "...\64Gram\..\ThirdParty\python\Scripts\python"
+          # cmake/validate_d3d_compiler.py only imports sys/os/re/hashlib, so a
+          # bare venv without any packages installed is enough.
+          $root = Join-Path $env:USERPROFILE 'TBuild'
+          $venv = Join-Path $root 'ThirdParty\python'
+          $exe = Join-Path $venv 'Scripts\python.exe'
+          if (Test-Path $exe) {
+            Write-Host "python venv already present"
+          } else {
+            New-Item -ItemType Directory -Force -Path (Join-Path $root 'ThirdParty') | Out-Null
+            # Skip the WindowsApps stub: running it opens the Store instead of
+            # executing python. Prefer the toolcache install, then PATH.
+            $sys = $null
+            $cached = @(Get-ChildItem 'C:\hostedtoolcache\windows\Python' -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName 'x64\python.exe' } |
+              Where-Object { Test-Path $_ })
+            if ($cached.Count -gt 0) {
+              $sys = $cached[0]
+            } else {
+              $cmd = Get-Command python -ErrorAction SilentlyContinue
+              if ($cmd -and $cmd.Source -notmatch 'WindowsApps') { $sys = $cmd.Source }
+            }
+            if (-not $sys) { throw "no usable system python to create the venv" }
+            Write-Host "creating venv with $sys"
+            & $sys -m venv $venv
+            if ($LASTEXITCODE -ne 0) { throw "python -m venv failed ($LASTEXITCODE)" }
+          }
+          & $exe -c "import sys, os, re, hashlib; print('ThirdParty python', sys.version.split()[0])"
+          if ($LASTEXITCODE -ne 0) { throw "ThirdParty python is not runnable" }
+          # prepare.py puts this on PATH before configure; mirror that.
+          "PATH=$venv\Scripts;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Telegram Desktop build.
         run: |
