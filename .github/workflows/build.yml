@@ -375,13 +375,21 @@ jobs:
           Write-Host ('Libraries tree = {0:N2} GB' -f $size)
           # No compression on purpose: .lib/.h compress poorly and a plain tar is
           # far faster than zip for several GB.
-          # TBuild\ThirdParty\python is included when present: it is a venv made
-          # by prepare.py's `python` stage and cmake's FindPython3 wants it, but
-          # it sits outside Libraries so it would otherwise be lost.
+          # TBuild\ThirdParty holds what prepare.py builds outside Libraries and
+          # what cmake looks up there by a literal path:
+          #   python - FindPython3 for cmake/validate_d3d_compiler.py
+          #   rust   - cargo for TelegramWidgetHelper (lib_widget_helper_rust.cmake
+          #            searches ${CMAKE_SOURCE_DIR}/../ThirdParty/rust/cargo/bin)
+          # Everything else under ThirdParty (twidget, nova-safe, tgcalls,
+          # libprisma, libfido2, libcbor, widget-sandbox, zxcvbn,
+          # xdg-desktop-portal) is a submodule inside the source tree, so it is
+          # cloned, not packed.
           $extra = @()
-          if (Test-Path "$env:TBUILD\ThirdParty\python") {
-            $extra += 'ThirdParty\python'
-            Write-Host "including ThirdParty\python"
+          foreach ($name in 'python', 'rust') {
+            if (Test-Path "$env:TBUILD\ThirdParty\$name") {
+              $extra += "ThirdParty\$name"
+              Write-Host "including ThirdParty\$name"
+            }
           }
           & tar -c -f $tar -C "$env:TBUILD" Libraries @extra
           if ($LASTEXITCODE -ne 0) { throw "tar pack failed ($LASTEXITCODE)" }
@@ -598,6 +606,64 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ThirdParty python is not runnable" }
           # prepare.py puts this on PATH before configure; mirror that.
           "PATH=$venv\Scripts;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Ensure Rust toolchain.
+        shell: pwsh
+        run: |
+          # prepare.py's `rust` stage installs the toolchain into TBuild\ThirdParty
+          # (\rust\rustup + \rust\cargo), i.e. OUTSIDE TBuild\Libraries, so reusing
+          # the libs-win64 artifact leaves configure with no cargo:
+          #   CMake Error at Telegram/cmake/lib_widget_helper_rust.cmake:28:
+          #     cargo was not found: TelegramWidgetHelper needs the Rust toolchain
+          #     of Telegram/build/prepare/prepare.py, or set TDESKTOP_CARGO.
+          # TelegramWidgetHelper is an unconditional dependency of Telegram
+          # (add_dependencies(Telegram TelegramWidgetHelper)), so it cannot be
+          # switched off.
+          #
+          # A stock toolchain is not enough either: build_widget_helper_rust.cmake
+          # builds the x86_64-win7-windows-msvc target with
+          #   -Z build-std=std,panic_abort
+          # which needs the rust-src component (RUSTC_BOOTSTRAP=1 is set by cmake).
+          # lib_widget_helper_rust.cmake looks for cargo ONLY in
+          #   ${CMAKE_SOURCE_DIR}/../ThirdParty/rust/cargo/bin  (NO_DEFAULT_PATH)
+          # and then on PATH, so RUSTUP_HOME/CARGO_HOME must sit exactly there.
+          $rustDir = Join-Path $env:USERPROFILE 'TBuild\ThirdParty\rust'
+          $cargoBin = Join-Path $rustDir 'cargo\bin'
+          $cargoExe = Join-Path $cargoBin 'cargo.exe'
+          $toolchain = '1.96.1'   # same pin as prepare.py
+          if (Test-Path $cargoExe) {
+            Write-Host "rust toolchain already present"
+          } else {
+            New-Item -ItemType Directory -Force -Path $rustDir | Out-Null
+            $init = Join-Path $rustDir 'rustup-init.exe'
+            Write-Host "downloading rustup-init"
+            Invoke-WebRequest -UseBasicParsing -OutFile $init `
+              -Uri 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+            $env:RUSTUP_HOME = Join-Path $rustDir 'rustup'
+            $env:CARGO_HOME = Join-Path $rustDir 'cargo'
+            & $init -y --no-modify-path --profile minimal `
+              --default-toolchain $toolchain --component rust-src
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            Remove-Item $init -Force -ErrorAction SilentlyContinue
+          }
+
+          # Same homes for this process so a component repair works below.
+          $env:RUSTUP_HOME = Join-Path $rustDir 'rustup'
+          $env:CARGO_HOME = Join-Path $rustDir 'cargo'
+          & $cargoExe --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo is not runnable" }
+
+          $srcRoot = Join-Path $env:RUSTUP_HOME "toolchains\$toolchain-x86_64-pc-windows-msvc\lib\rustlib\src\rust\library"
+          if (-not (Test-Path $srcRoot)) {
+            Write-Host "rust-src missing, adding it"
+            $rustupExe = Join-Path $cargoBin 'rustup.exe'
+            & $rustupExe component add rust-src --toolchain $toolchain
+            if ($LASTEXITCODE -ne 0) { throw "rustup component add rust-src failed ($LASTEXITCODE)" }
+          }
+          if (-not (Test-Path $srcRoot)) { throw "rust-src still missing at $srcRoot" }
+          Write-Host "rust-src OK"
+
+          "PATH=$cargoBin;$env:PATH" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Telegram Desktop build.
         run: |
