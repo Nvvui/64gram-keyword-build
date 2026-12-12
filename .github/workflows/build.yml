@@ -7,6 +7,10 @@ on:
         description: 'Upstream tag to build (empty = latest release)'
         required: false
         default: ''
+      libs_run_id:
+        description: 'Reuse the libs-win64 artifact from this run id (skips the ~2h20 Libraries job)'
+        required: false
+        default: ''
       force:
         description: 'Force build even if upstream ref unchanged'
         type: boolean
@@ -19,6 +23,9 @@ on:
 
 permissions:
   contents: write
+  # needed by download-artifact when reusing a libs-win64 artifact from an
+  # earlier run (inputs.libs_run_id)
+  actions: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -85,7 +92,10 @@ jobs:
   libs:
     name: Libraries (win64)
     needs: resolve
-    if: needs.resolve.outputs.build == 'true'
+    # Skip the whole 2h20 Libraries pass when an existing libs-win64 artifact is
+    # reused through inputs.libs_run_id (iterating on C++ errors only needs the
+    # app job).
+    if: needs.resolve.outputs.build == 'true' && github.event.inputs.libs_run_id == ''
     runs-on: windows-latest
     timeout-minutes: 330
     env:
@@ -115,7 +125,10 @@ jobs:
       - name: Prepare directories.
         run: |
           mkdir %userprofile%\TBuild\Libraries
-          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          rem Use a junction, not a symlink: bsdtar refuses to write below a
+          rem real symlink ("Cannot extract through symlink ... too many
+          rem symbolic link levels") and junctions need no admin rights.
+          mklink /j %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
           echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
           echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
 
@@ -378,7 +391,11 @@ jobs:
   app:
     name: Build Windows x64 Release
     needs: [resolve, libs]
-    if: needs.resolve.outputs.build == 'true'
+    # always() so the job still runs when libs was skipped for artifact reuse.
+    if: |
+      always() &&
+      needs.resolve.outputs.build == 'true' &&
+      (needs.libs.result == 'success' || github.event.inputs.libs_run_id != '')
     runs-on: windows-latest
     timeout-minutes: 355
     env:
@@ -408,7 +425,10 @@ jobs:
       - name: Prepare directories.
         run: |
           mkdir %userprofile%\TBuild\Libraries
-          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          rem Use a junction, not a symlink: bsdtar refuses to write below a
+          rem real symlink ("Cannot extract through symlink ... too many
+          rem symbolic link levels") and junctions need no admin rights.
+          mklink /j %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
           echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
           echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
 
@@ -494,26 +514,40 @@ jobs:
         with:
           name: libs-win64
           path: ${{ env.TBUILD }}
+          # empty input -> this run; non-empty -> reuse that run's libs-win64
+          run-id: ${{ github.event.inputs.libs_run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Unpack Libraries.
         shell: pwsh
         run: |
-          $tar = Join-Path "$env:TBUILD" 'libraries.tar'
+          # $env:TBUILD is a directory symlink (mklink /d %GITHUB_WORKSPACE%\TBuild
+          # -> %USERPROFILE%\TBuild). bsdtar refuses to create any entry below a
+          # path component that is a symlink:
+          #   Cannot extract through symlink \\?\D:\a\...\TBuild: too many
+          #   symbolic link levels
+          # which failed all 39604 entries. Packing worked only because -C is a
+          # plain chdir, which follows the link. Extract into the real target.
+          $real = Join-Path $env:USERPROFILE 'TBuild'
+          $tar = Join-Path $real 'libraries.tar'
           if (-not (Test-Path $tar)) {
-            Get-ChildItem "$env:TBUILD" -Force | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "  entry: $_" }
-            throw "libraries.tar was not downloaded into $env:TBUILD"
+            Get-ChildItem $real -Force -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "  entry: $_" }
+            throw "libraries.tar was not downloaded into $real"
           }
           Write-Host ('libraries.tar = {0:N2} GB' -f ((Get-Item $tar).Length / 1GB))
-          & tar -x -f $tar -C "$env:TBUILD"
+          & tar -x -f $tar -C $real
           if ($LASTEXITCODE -ne 0) { throw "tar unpack failed ($LASTEXITCODE)" }
           Remove-Item $tar -Force
 
-          $dirs = @(Get-ChildItem "$env:TBUILD\Libraries\win64" -Directory -ErrorAction SilentlyContinue)
+          $dirs = @(Get-ChildItem (Join-Path $real 'Libraries\win64') -Directory -ErrorAction SilentlyContinue)
           Write-Host "Libraries\win64 dirs: $($dirs.Count)"
-          $qt = @(Get-ChildItem "$env:TBUILD\Libraries\win64" -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue)
+          $qt = @(Get-ChildItem (Join-Path $real 'Libraries\win64') -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue)
           if (-not $qt) { throw "Qt directory missing after unpack" }
           $cfg = Join-Path $qt[0].FullName 'lib\cmake\Qt6\Qt6Config.cmake'
           if (-not (Test-Path $cfg)) { throw "Qt6Config.cmake missing after unpack" }
+          $avif = Join-Path $real 'Libraries\win64\libavif\Release\avif.lib'
+          if (-not (Test-Path $avif)) { throw "avif.lib missing after unpack" }
           Write-Host "unpacked OK: $($qt[0].Name)"
 
       - name: Telegram Desktop build.
