@@ -542,10 +542,10 @@ index 0000000..53e2017
 +} // namespace KeywordFilter
 diff --git a/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp
 new file mode 100644
-index 0000000..24417d4
+index 0000000..a731bfd
 --- /dev/null
 +++ b/Telegram/SourceFiles/keyword_filter/keyword_scope_box.cpp
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,589 @@
 +/*
 +This file is part of the 64Gram keyword filter mod,
 +based on Telegram Desktop sources.
@@ -589,7 +589,9 @@ index 0000000..24417d4
 +
 +// 规则或总开关变化后，让已打开的聊天按新状态重算消息可见性。
 +void RefreshChats(not_null<Main::Session*> session) {
-+	const auto list = session->data().chatsList()->indexed()->all();
++	// Dialogs::List deletes its copy constructor, so bind a reference to the
++	// const List& returned by all() instead of copying it.
++	const auto &list = session->data().chatsList()->indexed()->all();
 +	for (const auto &row : list) {
 +		if (const auto history = row->history()) {
 +			session->data().notifyHistoryChangeDelayed(history);

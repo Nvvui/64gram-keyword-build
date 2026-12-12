@@ -77,12 +77,17 @@ jobs:
             echo "Bumped UPSTREAM_REF: $OLD -> $NEWREF"
           fi
 
-  build:
-    name: Build Windows x64 Release
+  # ---------------------------------------------------------------- libraries
+  # Split from the app build on purpose: Libraries alone takes ~3h and the
+  # Telegram compile another ~3h, which together blow past the hard 6h per-job
+  # limit on GitHub-hosted runners (the previous single job was killed at
+  # 5h50 with the compile step still running).
+  libs:
+    name: Libraries (win64)
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: 330
     env:
       UPSTREAM_REF: ${{ needs.resolve.outputs.ref }}
       REPO_NAME: 64Gram
@@ -152,44 +157,6 @@ jobs:
         run: |
           nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
           nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
-
-      - name: Detect CMake generator.
-        shell: pwsh
-        run: |
-          # `cmake --help` prints every generator it knows about, including ones
-          # that are NOT installed on this machine (it is a static list, newest
-          # first). So parsing the text alone is useless - probe each candidate
-          # with a throwaway project and keep the first that really configures.
-          $m = cmake --help |
-            Select-String -Pattern '(Visual Studio \d+ \d{4})\s*='
-          $cands = @($m | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique)
-          if (-not $cands) { throw "No Visual Studio generator reported by cmake --help" }
-          Write-Host "candidates: $($cands -join ' | ')"
-
-          $probe = Join-Path $env:RUNNER_TEMP 'genprobe'
-          Remove-Item $probe -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path $probe | Out-Null
-          Set-Content -Path (Join-Path $probe 'CMakeLists.txt') -Encoding ascii -Value @(
-            'cmake_minimum_required(VERSION 3.16)',
-            'project(genprobe CXX)'
-          )
-
-          $gen = $null
-          foreach ($c in $cands) {
-            $bd = Join-Path $probe ('b' + ($c -replace '[^A-Za-z0-9]', '_'))
-            $out = & cmake -G $c -A x64 -S $probe -B $bd 2>&1
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host "accepted: [$c]"
-              $gen = $c
-              break
-            }
-            $why = $out | Select-String -SimpleMatch 'could not find' | Select-Object -First 1
-            Write-Host "rejected: [$c] $why"
-          }
-          if (-not $gen) {
-            throw "No usable Visual Studio generator among: $($cands -join ', ')"
-          }
-          "CMAKE_GEN=$gen" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Patch prepare.py (unpin yanked serde).
         shell: pwsh
@@ -383,6 +350,171 @@ jobs:
             exit 1
           }
           Write-Host "Release libraries OK: avif.lib + release Qt tls plugin present"
+
+      - name: Pack Libraries.
+        shell: pwsh
+        run: |
+          $src = "$env:TBUILD\Libraries"
+          if (-not (Test-Path $src)) { throw "Libraries directory missing" }
+          $tar = Join-Path $env:RUNNER_TEMP 'libraries.tar'
+          Remove-Item $tar -Force -ErrorAction SilentlyContinue
+          $size = (Get-ChildItem $src -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1GB
+          Write-Host ('Libraries tree = {0:N2} GB' -f $size)
+          # No compression on purpose: .lib/.h compress poorly and a plain tar is
+          # far faster than zip for several GB.
+          & tar -c -f $tar -C "$env:TBUILD" Libraries
+          if ($LASTEXITCODE -ne 0) { throw "tar pack failed ($LASTEXITCODE)" }
+          Write-Host ('libraries.tar = {0:N2} GB' -f ((Get-Item $tar).Length / 1GB))
+
+      - uses: actions/upload-artifact@v4
+        name: Upload Libraries.
+        with:
+          name: libs-win64
+          path: ${{ runner.temp }}\libraries.tar
+          compression-level: 0
+          retention-days: 3
+
+  # ---------------------------------------------------------------- app build
+  app:
+    name: Build Windows x64 Release
+    needs: [resolve, libs]
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 355
+    env:
+      UPSTREAM_REF: ${{ needs.resolve.outputs.ref }}
+      REPO_NAME: 64Gram
+      PREPARE_PATH: Telegram/build/prepare/prepare.py
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Checkout this repo (patches).
+        uses: actions/checkout@v4
+
+      - name: Clean up preinstalled software.
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories.
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Clone upstream.
+        uses: actions/checkout@v4
+        with:
+          repository: TDesktop-x64/tdesktop
+          ref: ${{ env.UPSTREAM_REF }}
+          submodules: recursive
+          path: TBuild\64Gram
+
+      - name: Apply keyword-filter patch.
+        run: |
+          cd /d %GITHUB_WORKSPACE%\TBuild\64Gram
+          git apply --whitespace=nowarn "%GITHUB_WORKSPACE%\patches\keyword-filter.patch"
+          git status --short
+
+      - name: First set up.
+        shell: bash
+        run: |
+          TBUILD="$GITHUB_WORKSPACE/TBuild"
+          REPO_NAME=64Gram
+          DOCPATH=$TBUILD/$REPO_NAME/docs/building-win.md
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+          echo "Configurate git for cherry-picks."
+          git config --global user.email "you@example.com"
+          git config --global user.name "Sample"
+
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Native Tools Command Prompt.
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
+
+      - name: NuGet sources.
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Detect CMake generator.
+        shell: pwsh
+        run: |
+          # `cmake --help` prints every generator it knows about, including ones
+          # that are NOT installed on this machine (it is a static list, newest
+          # first). So parsing the text alone is useless - probe each candidate
+          # with a throwaway project and keep the first that really configures.
+          $m = cmake --help |
+            Select-String -Pattern '(Visual Studio \d+ \d{4})\s*='
+          $cands = @($m | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique)
+          if (-not $cands) { throw "No Visual Studio generator reported by cmake --help" }
+          Write-Host "candidates: $($cands -join ' | ')"
+
+          $probe = Join-Path $env:RUNNER_TEMP 'genprobe'
+          Remove-Item $probe -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $probe | Out-Null
+          Set-Content -Path (Join-Path $probe 'CMakeLists.txt') -Encoding ascii -Value @(
+            'cmake_minimum_required(VERSION 3.16)',
+            'project(genprobe CXX)'
+          )
+
+          $gen = $null
+          foreach ($c in $cands) {
+            $bd = Join-Path $probe ('b' + ($c -replace '[^A-Za-z0-9]', '_'))
+            $out = & cmake -G $c -A x64 -S $probe -B $bd 2>&1
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "accepted: [$c]"
+              $gen = $c
+              break
+            }
+            $why = $out | Select-String -SimpleMatch 'could not find' | Select-Object -First 1
+            Write-Host "rejected: [$c] $why"
+          }
+          if (-not $gen) {
+            throw "No usable Visual Studio generator among: $($cands -join ', ')"
+          }
+          "CMAKE_GEN=$gen" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - uses: actions/download-artifact@v4
+        name: Download Libraries.
+        with:
+          name: libs-win64
+          path: ${{ env.TBUILD }}
+
+      - name: Unpack Libraries.
+        shell: pwsh
+        run: |
+          $tar = Join-Path "$env:TBUILD" 'libraries.tar'
+          if (-not (Test-Path $tar)) {
+            Get-ChildItem "$env:TBUILD" -Force | Select-Object -ExpandProperty Name | ForEach-Object { Write-Host "  entry: $_" }
+            throw "libraries.tar was not downloaded into $env:TBUILD"
+          }
+          Write-Host ('libraries.tar = {0:N2} GB' -f ((Get-Item $tar).Length / 1GB))
+          & tar -x -f $tar -C "$env:TBUILD"
+          if ($LASTEXITCODE -ne 0) { throw "tar unpack failed ($LASTEXITCODE)" }
+          Remove-Item $tar -Force
+
+          $dirs = @(Get-ChildItem "$env:TBUILD\Libraries\win64" -Directory -ErrorAction SilentlyContinue)
+          Write-Host "Libraries\win64 dirs: $($dirs.Count)"
+          $qt = @(Get-ChildItem "$env:TBUILD\Libraries\win64" -Directory -Filter 'Qt-*' -ErrorAction SilentlyContinue)
+          if (-not $qt) { throw "Qt directory missing after unpack" }
+          $cfg = Join-Path $qt[0].FullName 'lib\cmake\Qt6\Qt6Config.cmake'
+          if (-not (Test-Path $cfg)) { throw "Qt6Config.cmake missing after unpack" }
+          Write-Host "unpacked OK: $($qt[0].Name)"
 
       - name: Telegram Desktop build.
         run: |
