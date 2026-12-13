@@ -566,6 +566,26 @@ jobs:
           if (-not (Test-Path $avif)) { throw "avif.lib missing after unpack" }
           Write-Host "unpacked OK: $($qt[0].Name)"
 
+      - name: Disable Release debug info (fix LNK1102 out of memory).
+        shell: pwsh
+        run: |
+          # Telegram pins CMAKE_MSVC_DEBUG_INFORMATION_FORMAT to "Embedded"
+          # (/Z7) on every non-Debug config, so every obj carries its own
+          # debug records while the linker is told /DEBUG. Merging that much
+          # symbol data into a single PDB exhausts the linker heap on a 16 GB
+          # runner:
+          #   LINK : fatal error LNK1102: out of memory [Telegram.vcxproj]
+          # Dropping the non-Debug branch makes Release compile without /Z7
+          # and link with /DEBUG:NONE, which is also what we ship anyway.
+          $f = Join-Path $env:TBUILD '64Gram\cmake\variables.cmake'
+          if (-not (Test-Path $f)) { throw "variables.cmake not found: $f" }
+          $raw = Get-Content $f -Raw
+          $old = '"$<$<CONFIG:Debug>:ProgramDatabase>$<$<NOT:$<CONFIG:Debug>>:Embedded>"'
+          $new = '"$<$<CONFIG:Debug>:ProgramDatabase>"'
+          if (-not $raw.Contains($old)) { throw "debug-info pattern not found in $f" }
+          Set-Content -Path $f -Value $raw.Replace($old, $new) -NoNewline
+          Select-String -Path $f -Pattern 'CMAKE_MSVC_DEBUG_INFORMATION_FORMAT' -Context 0,2
+
       - name: Ensure ThirdParty python venv.
         shell: pwsh
         run: |
@@ -680,7 +700,18 @@ jobs:
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
           if errorlevel 1 exit /b 1
-          cmake --build ..\out --config Release --parallel
+          rem Cap project-level parallelism: the runner has 4 vCPUs and 16 GB,
+          rem and unbounded "/m" lets several link.exe instances fight for it.
+          cmake --build ..\out --config Release --parallel 4
+          if errorlevel 1 goto relink
+          goto built
+          :relink
+          rem Second chance: obj files are all on disk, so this only re-runs the
+          rem linker. One project at a time gives it the whole 16 GB.
+          echo [retry] first pass failed, relinking single-threaded
+          cmake --build ..\out --config Release --parallel 1
+          if errorlevel 1 exit /b 1
+          :built
 
       - name: Move artifact.
         shell: pwsh
