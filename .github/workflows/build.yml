@@ -734,5 +734,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Do NOT use "gh release create --clobber": the runner's preinstalled
+          # gh is older than 2.42 and rejects that flag outright
+          # ("unknown flag: --clobber"), which killed the job after the exe had
+          # already been built and uploaded. Delete-then-create is version-safe.
           $tag = "kw-$env:UPSTREAM_REF"
-          gh release create $tag artifact\64Gram.exe --title "keyword-filter edition $env:UPSTREAM_REF" --notes "64Gram $env:UPSTREAM_REF with keyword filter feature. Portable usage: keep 64Gram.exe next to an empty TelegramForcePortable folder. Built on GitHub Actions." --clobber
+          gh release delete $tag --yes 2>$null
+          gh release create $tag artifact\64Gram.exe --title "keyword-filter edition $env:UPSTREAM_REF" --notes "64Gram $env:UPSTREAM_REF with keyword filter feature. Portable usage: keep 64Gram.exe next to an empty TelegramForcePortable folder. Built on GitHub Actions."
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
